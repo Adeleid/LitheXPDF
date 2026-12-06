@@ -335,3 +335,48 @@ pub fn run() {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::image_extension;
+
+    const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+    const JPEG_MAGIC: &[u8] = &[0xff, 0xd8, 0xff];
+    const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+    #[test]
+    fn accepts_matching_image_signatures() {
+        assert_eq!(image_extension("png", PNG_MAGIC).unwrap(), "png");
+        assert_eq!(image_extension("jpg", JPEG_MAGIC).unwrap(), "jpg");
+    }
+
+    #[test]
+    fn rejects_mismatched_unknown_and_truncated_signatures() {
+        for (format, bytes) in [
+            ("png", JPEG_MAGIC),
+            ("jpg", PNG_MAGIC),
+            ("gif", PNG_MAGIC),
+            ("png", &PNG_MAGIC[..7]),
+            ("jpg", &JPEG_MAGIC[..2]),
+            ("png", &[][..]),
+        ] {
+            assert_eq!(
+                image_extension(format, bytes).unwrap_err(),
+                "Invalid image format or image data"
+            );
+        }
+    }
+
+    #[test]
+    fn enforces_image_size_limit() {
+        let mut bytes = vec![0; MAX_IMAGE_BYTES];
+        bytes[..PNG_MAGIC.len()].copy_from_slice(PNG_MAGIC);
+        assert_eq!(image_extension("png", &bytes).unwrap(), "png");
+
+        bytes.push(0);
+        assert_eq!(
+            image_extension("png", &bytes).unwrap_err(),
+            "Export image exceeds the size limit"
+        );
+    }
+}
