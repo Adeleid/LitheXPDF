@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use supervisor::{AppState, OpenDocumentResult, PrintJobResult, TextSearchResult};
 use tauri::{Manager, RunEvent};
+use tauri_plugin_dialog::DialogExt;
 
 struct StartupPdfPath(Mutex<Option<String>>);
 
@@ -102,6 +103,72 @@ async fn render_page(
         )
         .await
         .map(tauri::ipc::Response::new)
+}
+
+fn image_extension(format: &str, bytes: &[u8]) -> Result<&'static str, String> {
+    if bytes.len() > 32 * 1024 * 1024 {
+        return Err("Export image exceeds the size limit".into());
+    }
+    match format {
+        "png" if bytes.starts_with(b"\x89PNG\r\n\x1a\n") => Ok("png"),
+        "jpg" if bytes.starts_with(&[0xff, 0xd8, 0xff]) => Ok("jpg"),
+        _ => Err("Invalid image format or image data".into()),
+    }
+}
+
+#[tauri::command]
+async fn save_page_image(
+    app: tauri::AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<bool, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary image data".into());
+    };
+    let format = request
+        .headers()
+        .get("x-image-format")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    let extension = image_extension(format, bytes)?;
+    let page = request
+        .headers()
+        .get("x-page-number")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|number| *number > 0)
+        .ok_or_else(|| "Invalid page number".to_string())?;
+    let data = bytes.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let label = if extension == "png" {
+            "PNG image"
+        } else {
+            "JPEG image"
+        };
+        let Some(path) = app
+            .dialog()
+            .file()
+            .add_filter(label, &[extension])
+            .set_file_name(format!("page-{page}.{extension}"))
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = path.into_path().map_err(|error| error.to_string())?;
+        if !path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case(extension)
+                    || (extension == "jpg" && value.eq_ignore_ascii_case("jpeg"))
+            })
+        {
+            return Err(format!("Choose a file with the .{extension} extension"));
+        }
+        std::fs::write(path, data).map_err(|error| format!("Could not save image: {error}"))?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| format!("Could not complete image export: {error}"))?
 }
 
 #[tauri::command]
@@ -240,6 +307,7 @@ pub fn run() {
             open_default_pdf_settings,
             open_pdf,
             render_page,
+            save_page_image,
             search_text,
             print_pdf,
             cancel_render,
